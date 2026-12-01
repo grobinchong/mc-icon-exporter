@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "mc-icon-exporter",
+  "version": "${version}",
+  "name": "MC Icon Exporter",
+  "description": "Exports crisp 64x64 transparent GUI inventory item icons for all registered Minecraft items into mc_icons.zip.",
+  "authors": ["IQcommunity"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "net.iqcommunity.iconexporter.IconExporterClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.3",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
