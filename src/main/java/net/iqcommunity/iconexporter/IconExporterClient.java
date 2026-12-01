@@ -4,12 +4,14 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.textures.GpuTexture;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.render.GuiRenderer;
 import net.minecraft.client.renderer.state.gui.GuiRenderState;
@@ -22,6 +24,7 @@ import net.minecraft.world.item.Items;
 import org.joml.Vector4f;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -33,6 +36,7 @@ public class IconExporterClient implements ClientModInitializer {
 
     private static final int DEFAULT_SIZE = 64;
     private static final Vector4f TRANSPARENT = new Vector4f(0f, 0f, 0f, 0f);
+    private static final int BUFFER_USAGE_READ_COPY = 9; // GpuBuffer.USAGE_MAP_READ | USAGE_COPY_DST
 
     private static ExportSession activeSession;
 
@@ -105,9 +109,16 @@ public class IconExporterClient implements ClientModInitializer {
         }
 
         RenderTarget mainTarget = mc.gameRenderer.mainRenderTarget();
+        GpuTexture colorTexture = mainTarget.getColorTexture();
+        if (colorTexture == null) {
+            return;
+        }
+
+        int width = mainTarget.width;
+        int height = mainTarget.height;
         int size = session.size;
-        int cols = Math.max(1, mainTarget.width / size);
-        int rows = Math.max(1, mainTarget.height / size);
+        int cols = Math.max(1, width / size);
+        int rows = Math.max(1, height / size);
         int batchSize = cols * rows;
 
         int start = session.index;
@@ -120,7 +131,7 @@ public class IconExporterClient implements ClientModInitializer {
         float itemScale = (float) size / (16.0f * guiScale);
 
         RenderSystem.getDevice().createCommandEncoder().clearColorAndDepthTextures(
-                mainTarget.getColorTexture(),
+                colorTexture,
                 TRANSPARENT,
                 mainTarget.getDepthTexture(),
                 1.0
@@ -146,41 +157,59 @@ public class IconExporterClient implements ClientModInitializer {
             guiRenderer.endFrame();
         }
 
+        int blockSize = colorTexture.getFormat().blockSize();
+        long byteSize = (long) width * height * blockSize;
+        GpuBuffer gpuBuffer = RenderSystem.getDevice().createBuffer(
+                () -> "IconExporterReadback",
+                BUFFER_USAGE_READ_COPY,
+                byteSize
+        );
+
         session.waitingForCapture = true;
-        Screenshot.takeScreenshot(mainTarget, fullImage -> {
-            try (NativeImage screen = fullImage) {
-                for (int i = 0; i < batch.size(); i++) {
-                    int col = i % cols;
-                    int row = i / cols;
-                    int srcX = col * size;
-                    int srcY = row * size;
-                    if (srcX + size > screen.getWidth() || srcY + size > screen.getHeight()) {
-                        continue;
-                    }
-                    try (NativeImage cell = new NativeImage(size, size, false)) {
-                        for (int y = 0; y < size; y++) {
-                            for (int x = 0; x < size; x++) {
-                                cell.setPixel(x, y, screen.getPixel(srcX + x, srcY + y));
+        RenderSystem.getDevice().createCommandEncoder().copyTextureToBuffer(
+                colorTexture,
+                gpuBuffer,
+                0L,
+                () -> {
+                    try (gpuBuffer; GpuBufferSlice.MappedView mapped = gpuBuffer.map(true, false)) {
+                        ByteBuffer data = mapped.data();
+                        for (int i = 0; i < batch.size(); i++) {
+                            int col = i % cols;
+                            int row = i / cols;
+                            int baseX = col * size;
+                            int baseY = row * size;
+                            if (baseX + size > width || baseY + size > height) {
+                                continue;
+                            }
+                            try (NativeImage cell = new NativeImage(size, size, false)) {
+                                for (int y = 0; y < size; y++) {
+                                    int flippedY = height - 1 - (baseY + y);
+                                    for (int x = 0; x < size; x++) {
+                                        int offset = ((baseX + x) + flippedY * width) * blockSize;
+                                        int abgr = data.getInt(offset);
+                                        cell.setPixelABGR(x, y, abgr);
+                                    }
+                                }
+                                Path tmp = Files.createTempFile("mc_icon_", ".png");
+                                try {
+                                    cell.writeToFile(tmp);
+                                    session.zos.putNextEntry(new ZipEntry("item/" + batch.get(i).name() + ".png"));
+                                    session.zos.write(Files.readAllBytes(tmp));
+                                    session.zos.closeEntry();
+                                    session.exported++;
+                                } finally {
+                                    Files.deleteIfExists(tmp);
+                                }
                             }
                         }
-                        Path tmp = Files.createTempFile("mc_icon_", ".png");
-                        try {
-                            cell.writeToFile(tmp);
-                            session.zos.putNextEntry(new ZipEntry("item/" + batch.get(i).name() + ".png"));
-                            session.zos.write(Files.readAllBytes(tmp));
-                            session.zos.closeEntry();
-                            session.exported++;
-                        } finally {
-                            Files.deleteIfExists(tmp);
-                        }
+                        session.index = end;
+                        session.waitingForCapture = false;
+                    } catch (Exception ex) {
+                        mc.execute(() -> finishSession(mc, session, ex));
                     }
-                }
-                session.index = end;
-                session.waitingForCapture = false;
-            } catch (Exception ex) {
-                mc.execute(() -> finishSession(mc, session, ex));
-            }
-        });
+                },
+                0
+        );
     }
 
     private static void finishSession(Minecraft mc, ExportSession session, Exception error) {
